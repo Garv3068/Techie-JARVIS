@@ -1,8 +1,7 @@
-# 🤖 MARK XXX
+# 🤖 Techie
 
-**Watch The Detailed Video To Set-up This Model**: https://www.youtube.com/watch?v=-YjbWjv1tJg
 
-### Next-Generation Personal AI Assistant — By FatihMakes
+### Next-Generation Personal AI Assistant — By Garv
 
 A real-time voice AI that can hear, see, understand, and control your Windows computer.
 Local execution. Zero subscriptions(Unless you want to increase request by buying requests from Google AI Studio).
@@ -10,7 +9,7 @@ Built for intelligent automation.
 
 ## ✨ Overview
 
-**MARK XXX** is an advanced voice-driven AI assistant designed to turn your computer into an interactive intelligent system.
+**Techie** is an advanced voice-driven AI assistant designed to turn your computer into an interactive intelligent system.
 
 Speak naturally — it listens, understands context, responds with a human-like voice, and executes tasks across your system automatically.
 
@@ -38,11 +37,6 @@ python main.py
 Enter your free Gemini API key on first launch.
 System ready in minutes.
 
-If you got some problems or questions to ask or just want to support;
-
-YouTube Account: [text](https://www.youtube.com/@FatihMakes)
-Instagram Account: [text](https://www.instagram.com/fatihmakes/)
-
 ## 📋 Requirements
 
 * Windows 10 / 11
@@ -50,7 +44,6 @@ Instagram Account: [text](https://www.instagram.com/fatihmakes/)
 * Microphone
 * Gemini API key
 
-## ⚠️ License
 
 Personal and non-commercial use only.
 Licensed under **Creative Commons BY-NC 4.0**.
