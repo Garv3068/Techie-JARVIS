@@ -28,8 +28,7 @@ Designed for speed, autonomy, and real-world usability.
 ## ⚡ Quick Start
 
 ```bash
-git clone github.com/FatihMakes/Mark-XXX.git
-cd mark-xxx
+git clone github.com/Garv3068/Techie-JARVIS.git
 python setup.py
 python main.py
 ```
@@ -46,7 +45,3 @@ System ready in minutes.
 
 
 Personal and non-commercial use only.
-Licensed under **Creative Commons BY-NC 4.0**.
-
-Engineered by a 17-year-old building a real JARVIS-style assistant.
-⭐ Star the repository to support the project.
