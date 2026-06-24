@@ -4,8 +4,15 @@ import concurrent.futures
 import platform
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse, quote_plus
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
+
+
+# ---------------------------------------------------------------------------
+# Browser detection helpers
+# ---------------------------------------------------------------------------
 
 def _get_default_browser_id() -> str:
     """Returns raw default browser identifier string for current OS."""
@@ -42,6 +49,7 @@ def _get_default_browser_id() -> str:
 
     return ""
 
+
 _BROWSER_BINARIES = {
     "Windows": {
         "opera":   ["opera.exe"],
@@ -66,6 +74,24 @@ _BROWSER_BINARIES = {
     },
 }
 
+# FIX #11 — per-engine user agents instead of one hardcoded Chrome string
+USER_AGENTS = {
+    "chromium": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "firefox": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:120.0) "
+        "Gecko/20100101 Firefox/120.0"
+    ),
+    "webkit": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+        "Version/17.0 Safari/605.1.15"
+    ),
+}
+
 
 def _get_opera_executable() -> str | None:
     if platform.system() != "Windows":
@@ -84,7 +110,6 @@ def _get_opera_executable() -> str | None:
                     key  = winreg.OpenKey(hive, key_path)
                     val  = winreg.QueryValue(key, None)
                     winreg.CloseKey(key)
-                    # Strip quotes and args
                     exe  = val.strip().strip('"').split('"')[0].split(" --")[0].strip()
                     if exe and Path(exe).exists():
                         print(f"[Browser] 🔍 Opera found via registry: {exe}")
@@ -136,21 +161,24 @@ def _find_browser_executable(prog_id: str) -> tuple:
     if "chrome" in prog_id or not prog_id:
         return "chromium", None, "chrome"
 
-
     return "chromium", None, None
 
 
+# ---------------------------------------------------------------------------
+# Core browser thread
+# ---------------------------------------------------------------------------
+
 class _BrowserThread:
 
-
     def __init__(self):
-        self._loop       = None
-        self._thread     = None
-        self._ready      = threading.Event()
-        self._playwright = None
-        self._browser    = None
-        self._context    = None
-        self._page       = None
+        self._loop        = None
+        self._thread      = None
+        self._ready       = threading.Event()
+        self._playwright  = None
+        self._browser     = None
+        self._context     = None
+        self._page        = None
+        self._engine_name = "chromium"   # tracked for correct user-agent (FIX #11)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -176,7 +204,7 @@ class _BrowserThread:
             raise RuntimeError("BrowserThread not started.")
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result(timeout=timeout)
-    
+
     async def _get_page(self):
         if self._page is None or self._page.is_closed():
             await self._launch()
@@ -185,6 +213,7 @@ class _BrowserThread:
     async def _launch(self):
         prog_id                        = _get_default_browser_id()
         engine_name, exe_path, channel = _find_browser_executable(prog_id)
+        self._engine_name              = engine_name           # FIX #11 — store for UA lookup
         engine                         = getattr(self._playwright, engine_name)
 
         launch_kwargs = {"headless": False}
@@ -207,20 +236,29 @@ class _BrowserThread:
                 )
         except Exception as e:
             print(f"[Browser] ⚠️ Launch failed ({e}), falling back to built-in Chromium")
+            self._engine_name = "chromium"
             self._browser = await self._playwright.chromium.launch(
                 headless=False,
                 args=["--start-maximized"]
             )
 
+        # FIX #11 — use correct user-agent for the actual engine
+        user_agent = USER_AGENTS.get(self._engine_name, USER_AGENTS["chromium"])
+
         self._context = await self._browser.new_context(
             viewport=None,
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/120.0.0.0 Safari/537.36"
-            )
+            user_agent=user_agent
         )
+
+        # FIX #4 — track new tabs opened by clicks/links
+        self._context.on("page", self._on_new_page)
+
         self._page = await self._context.new_page()
+
+    def _on_new_page(self, page):
+        """Switch _page reference whenever a new tab/popup opens."""
+        print(f"[Browser] 🔀 New tab detected — switching to it")
+        self._page = page
 
     async def _close(self):
         if self._browser:
@@ -231,8 +269,13 @@ class _BrowserThread:
             await self._playwright.stop()
             self._playwright = None
 
+    # -----------------------------------------------------------------------
+    # Navigation
+    # -----------------------------------------------------------------------
+
     async def _go_to(self, url: str) -> str:
-        if not url.startswith("http"):
+        # FIX #2 — robust scheme check
+        if not urlparse(url).scheme:
             url = "https://" + url
         page = await self._get_page()
         try:
@@ -244,13 +287,35 @@ class _BrowserThread:
             return f"Navigation error: {e}"
 
     async def _search(self, query: str, engine: str = "google") -> str:
+        # FIX #1 — proper URL encoding
+        encoded = quote_plus(query)
         engines = {
-            "google":     f"https://www.google.com/search?q={query.replace(' ', '+')}",
-            "bing":       f"https://www.bing.com/search?q={query.replace(' ', '+')}",
-            "duckduckgo": f"https://duckduckgo.com/?q={query.replace(' ', '+')}",
+            "google":     f"https://www.google.com/search?q={encoded}",
+            "bing":       f"https://www.bing.com/search?q={encoded}",
+            "duckduckgo": f"https://duckduckgo.com/?q={encoded}",
         }
         url = engines.get(engine.lower(), engines["google"])
         return await self._go_to(url)
+
+    # UPGRADE #10 — back / forward / refresh
+    async def _navigate(self, direction: str) -> str:
+        page = await self._get_page()
+        try:
+            if direction == "back":
+                await page.go_back(timeout=10000)
+            elif direction == "forward":
+                await page.go_forward(timeout=10000)
+            elif direction == "refresh":
+                await page.reload(timeout=10000)
+            else:
+                return f"Unknown direction: {direction}. Use back/forward/refresh."
+            return f"Navigation: {direction} → {page.url}"
+        except Exception as e:
+            return f"Navigation error: {e}"
+
+    # -----------------------------------------------------------------------
+    # Interaction
+    # -----------------------------------------------------------------------
 
     async def _click(self, selector=None, text=None) -> str:
         page = await self._get_page()
@@ -268,9 +333,12 @@ class _BrowserThread:
             return f"Click error: {e}"
 
     async def _type(self, selector=None, text: str = "", clear_first: bool = True) -> str:
+        # FIX #3 — explicit guard instead of silent :focus fallback
+        if not selector:
+            return "No selector provided for type action."
         page = await self._get_page()
         try:
-            element = page.locator(selector).first if selector else page.locator(":focus")
+            element = page.locator(selector).first
             if clear_first:
                 await element.clear()
             await element.type(text, delay=50)
@@ -295,13 +363,45 @@ class _BrowserThread:
         except Exception as e:
             return f"Key error: {e}"
 
+    # UPGRADE #9 — dropdown select
+    async def _select(self, selector: str, value: str) -> str:
+        page = await self._get_page()
+        try:
+            await page.select_option(selector, value)
+            return f"Selected '{value}' in {selector}"
+        except Exception as e:
+            return f"Select error: {e}"
+
+    # -----------------------------------------------------------------------
+    # Page reading
+    # -----------------------------------------------------------------------
+
     async def _get_text(self) -> str:
         page = await self._get_page()
         try:
             text = await page.inner_text("body")
-            return text[:4000] if len(text) > 4000 else text
+            if len(text) > 4000:
+                return text[:4000] + "\n\n[Output truncated — showing first 4000 chars]"
+            return text
         except Exception as e:
             return f"Could not get page text: {e}"
+
+    # UPGRADE #7 — get title
+    async def _get_title(self) -> str:
+        page = await self._get_page()
+        try:
+            return await page.title()
+        except Exception as e:
+            return f"Could not get title: {e}"
+
+    # UPGRADE #7 — get current URL
+    async def _get_url(self) -> str:
+        page = await self._get_page()
+        return page.url
+
+    # -----------------------------------------------------------------------
+    # Forms
+    # -----------------------------------------------------------------------
 
     async def _fill_form(self, fields: dict) -> str:
         page    = await self._get_page()
@@ -315,6 +415,10 @@ class _BrowserThread:
             except Exception as e:
                 results.append(f"✗ {selector}: {e}")
         return "Form filled: " + ", ".join(results)
+
+    # -----------------------------------------------------------------------
+    # Smart helpers
+    # -----------------------------------------------------------------------
 
     async def _smart_click(self, description: str) -> str:
         page       = await self._get_page()
@@ -366,9 +470,38 @@ class _BrowserThread:
 
         return f"Could not find input: '{description}'"
 
+    # UPGRADE #8 — wait for element
+    async def _wait_for(self, selector: str, timeout: int = 5000) -> str:
+        page = await self._get_page()
+        try:
+            await page.wait_for_selector(selector, timeout=timeout)
+            return f"Element appeared: {selector}"
+        except PlaywrightTimeout:
+            return f"Timed out waiting for: {selector}"
+        except Exception as e:
+            return f"Wait error: {e}"
+
+    # UPGRADE #6 — screenshot
+    async def _screenshot(self, path: str = "screenshot.png") -> str:
+        page = await self._get_page()
+        try:
+            await page.screenshot(path=path, full_page=False)
+            return f"Screenshot saved: {path}"
+        except Exception as e:
+            return f"Screenshot error: {e}"
+
+    # -----------------------------------------------------------------------
+    # Close
+    # -----------------------------------------------------------------------
+
     async def _close_browser(self) -> str:
         await self._close()
         return "Browser closed."
+
+
+# ---------------------------------------------------------------------------
+# Singleton management
+# ---------------------------------------------------------------------------
 
 _bt         = _BrowserThread()
 _bt_started = False
@@ -382,6 +515,11 @@ def _ensure_started():
             _bt.start()
             _bt_started = True
 
+
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
+
 def browser_control(
     parameters:     dict,
     response=None,
@@ -393,18 +531,22 @@ def browser_control(
 
     parameters:
         action      : go_to | search | click | type | scroll | fill_form |
-                      smart_click | smart_type | get_text | press | close
+                      smart_click | smart_type | get_text | get_title | get_url |
+                      press | select | navigate | wait_for | screenshot | close
         url         : URL for go_to
         query       : search query
         engine      : google | bing | duckduckgo (default: google)
-        selector    : CSS selector for click/type
+        selector    : CSS selector for click/type/select/wait_for
         text        : text to click or type
+        value       : value to select in a <select> element
         description : element description for smart_click/smart_type
-        direction   : up | down for scroll
+        direction   : up | down for scroll  |  back | forward | refresh for navigate
         amount      : scroll amount in pixels (default: 500)
         key         : key name for press (e.g. Enter, Escape, Tab)
         fields      : {selector: value} dict for fill_form
         clear_first : bool, clear input before typing (default: True)
+        timeout     : ms timeout for wait_for (default: 5000)
+        path        : file path for screenshot (default: screenshot.png)
     """
     _ensure_started()
 
@@ -455,11 +597,46 @@ def browser_control(
         elif action == "get_text":
             result = _bt.run(_bt._get_text())
 
+        # UPGRADE #7
+        elif action == "get_title":
+            result = _bt.run(_bt._get_title())
+
+        elif action == "get_url":
+            result = _bt.run(_bt._get_url())
+
         elif action == "press":
             result = _bt.run(_bt._press(parameters.get("key", "Enter")))
 
+        # UPGRADE #9
+        elif action == "select":
+            result = _bt.run(_bt._select(
+                parameters.get("selector", ""),
+                parameters.get("value", "")
+            ))
+
+        # UPGRADE #10
+        elif action == "navigate":
+            result = _bt.run(_bt._navigate(parameters.get("direction", "back")))
+
+        # UPGRADE #8
+        elif action == "wait_for":
+            result = _bt.run(_bt._wait_for(
+                parameters.get("selector", ""),
+                parameters.get("timeout", 5000)
+            ))
+
+        # UPGRADE #6
+        elif action == "screenshot":
+            result = _bt.run(_bt._screenshot(
+                parameters.get("path", "screenshot.png")
+            ))
+
         elif action == "close":
             result = _bt.run(_bt._close_browser())
+            # FIX #5 — reset started flag so next call re-launches cleanly
+            global _bt_started
+            with _bt_lock:
+                _bt_started = False
 
         else:
             result = f"Unknown action: {action}"
