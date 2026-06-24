@@ -208,71 +208,80 @@ class JarvisUI:
     # ─────────────────────────────────────────────────────────────────────────
     def _load_face(self, path):
         """Try to open path as a video first; fall back to static image."""
-        import cv2 as _cv2
         self._video_cap   = None
         self._video_frame = 0
         FW = self.FACE_SZ
 
-        # ── try video ────────────────────────────────────────────────────
-        try:
-            cap = _cv2.VideoCapture(str(path))
-            if cap.isOpened():
-                self._video_cap   = cap
-                self._video_fps   = cap.get(_cv2.CAP_PROP_FPS) or 25.0
-                self._video_total = int(cap.get(_cv2.CAP_PROP_FRAME_COUNT))
-                self._video_last  = time.time()
-                # build circular mask once
-                self._video_mask = Image.new("L", (FW, FW), 0)
-                ImageDraw.Draw(self._video_mask).ellipse((2, 2, FW-2, FW-2), fill=255)
-                self._has_face = True
-                self._face_pil = None          # will be filled per-frame
-                return
-        except Exception:
-            pass
+        # Resolve path: if given path doesn't exist, search next to script
+        p = Path(str(path)) if path else None
+        if p is None or not p.exists():
+            for candidate_name in ["JARVIS_FACE.mp4", "face.mp4", "jarvis_face.mp4"]:
+                candidate = BASE_DIR / candidate_name
+                if candidate.exists():
+                    p = candidate
+                    print(f"[JARVIS] Video found at: {p}")
+                    break
+            else:
+                print(f"[JARVIS] WARNING: '{path}' not found, also checked {BASE_DIR}")
+                p = Path(str(path)) if path else Path("")
+        else:
+            print(f"[JARVIS] Loading face from: {p}")
 
-        # ── fall back to static image ─────────────────────────────────────
+        # Try video
         try:
-            img  = Image.open(path).convert("RGBA").resize((FW, FW), Image.LANCZOS)
+            import cv2 as _cv2
+            cap = _cv2.VideoCapture(str(p))
+            if cap.isOpened():
+                fps    = cap.get(_cv2.CAP_PROP_FPS) or 25.0
+                frames = int(cap.get(_cv2.CAP_PROP_FRAME_COUNT))
+                print(f"[JARVIS] Video opened OK — {frames} frames @ {fps:.1f} fps")
+                self._video_cap   = cap
+                self._video_fps   = fps
+                self._video_total = frames
+                self._video_last  = time.time()
+                self._has_face = True
+                self._face_pil = None
+                return
+            else:
+                print(f"[JARVIS] cv2 could not open: {p}")
+        except ImportError:
+            print("[JARVIS] ERROR: opencv-python not installed. Run: pip install opencv-python")
+        except Exception as e:
+            print(f"[JARVIS] Video load error: {e}")
+
+        # Fall back to static image
+        try:
+            img  = Image.open(p).convert("RGBA").resize((FW, FW), Image.LANCZOS)
             mask = Image.new("L", (FW, FW), 0)
             ImageDraw.Draw(mask).ellipse((2, 2, FW-2, FW-2), fill=255)
             img.putalpha(mask)
             self._face_pil = img
             self._has_face = True
-        except Exception:
+            print(f"[JARVIS] Loaded as static image: {p}")
+        except Exception as ex:
+            print(f"[JARVIS] Static image load also failed: {ex}")
             self._has_face = False
 
     def _next_video_frame(self):
-        """Advance video to the next frame only while speaking; freeze when idle."""
+        """Advance video every frame continuously; loop when finished."""
         import cv2 as _cv2
         FW  = self.FACE_SZ
         now = time.time()
         dt  = 1.0 / self._video_fps
 
-        # Only advance frames when JARVIS is speaking
-        if self.speaking and now - self._video_last >= dt:
+        # Always advance frames at the video's native FPS
+        if now - self._video_last >= dt:
             ret, frame = self._video_cap.read()
             if not ret:
-                # loop back
+                # loop back to beginning
                 self._video_cap.set(_cv2.CAP_PROP_POS_FRAMES, 0)
                 ret, frame = self._video_cap.read()
             if ret:
-                # Convert BGR → RGB, resize, apply circular mask
+                # Convert BGR → RGB, resize to fill center area (keep aspect ratio)
                 frame = _cv2.cvtColor(frame, _cv2.COLOR_BGR2RGB)
-                img   = Image.fromarray(frame).resize((FW, FW), Image.BILINEAR).convert("RGBA")
-                img.putalpha(self._video_mask)
+                img   = Image.fromarray(frame).convert("RGB")
                 self._face_pil   = img
                 self._video_last = now
-        elif not self.speaking and self._face_pil is None:
-            # Load the very first frame as the still image when idle
-            self._video_cap.set(_cv2.CAP_PROP_POS_FRAMES, 0)
-            ret, frame = self._video_cap.read()
-            if ret:
-                frame = _cv2.cvtColor(frame, _cv2.COLOR_BGR2RGB)
-                img   = Image.fromarray(frame).resize((FW, FW), Image.BILINEAR).convert("RGBA")
-                img.putalpha(self._video_mask)
-                self._face_pil = img
-                # Rewind so next speak starts from frame 0
-                self._video_cap.set(_cv2.CAP_PROP_POS_FRAMES, 0)
 
         return self._face_pil
 
@@ -593,6 +602,7 @@ class JarvisUI:
             ("MEMORY CORE",   C_GREEN),
             ("TOOL AGENT",    C_GREEN),
             ("NET UPLINK",    C_GREEN if _HAS_PSUTIL else C_ACC2),
+            ("GESTURE CTRL",  C_ACC2),
         ]
         for name, col in systems:
             pulse = math.sin(t * 0.05) > 0
@@ -616,130 +626,36 @@ class JarvisUI:
         FCY  = self.FCY
         FW   = self.FACE_SZ
 
-        # ── halo glow rings ───────────────────────────────────────────────
-        for r in range(int(FW * 0.58), int(FW * 0.30), -20):
-            frac = 1.0 - (r - FW*0.30) / (FW*0.28)
-            ga   = max(0, min(255, int(self.halo_a * 0.08 * frac)))
-            c.create_oval(FCX-r, FCY-r, FCX+r, FCY+r,
-                          outline=self._ac(0, 212, 255, ga), width=2)
-
-        # ── pulse rings ───────────────────────────────────────────────────
-        for pr in self.pulse_r:
-            pa = max(0, int(210 * (1.0 - pr / (FW * 0.72))))
-            r  = int(pr)
-            c.create_oval(FCX-r, FCY-r, FCX+r, FCY+r,
-                          outline=self._ac(0, 212, 255, pa), width=2)
-
-        # ── spinning segmented rings ──────────────────────────────────────
-        ring_defs = [
-            (0.50, 3, 120, 80),
-            (0.41, 2,  80, 58),
-            (0.33, 1,  55, 42),
-        ]
-        for idx, (r_frac, w_ring, arc_l, gap) in enumerate(ring_defs):
-            rr     = int(FW * r_frac)
-            base_a = self.rings_spin[idx]
-            a_val  = max(0, min(255, int(self.halo_a * (1.0 - idx * 0.18))))
-            col    = self._ac(0, 212, 255, a_val)
-            segs   = 360 // (arc_l + gap)
-            for s in range(segs):
-                start = (base_a + s * (arc_l + gap)) % 360
-                c.create_arc(FCX-rr, FCY-rr, FCX+rr, FCY+rr,
-                             start=start, extent=arc_l,
-                             outline=col, width=w_ring, style="arc")
-
-        # ── scan arcs ─────────────────────────────────────────────────────
-        sr      = int(FW * 0.52)
-        scan_a  = min(255, int(self.halo_a * 1.4))
-        arc_ext = 72 if self.speaking else 44
-        c.create_arc(FCX-sr, FCY-sr, FCX+sr, FCY+sr,
-                     start=self.scan_angle, extent=arc_ext,
-                     outline=self._ac(0, 212, 255, scan_a), width=3, style="arc")
-        c.create_arc(FCX-sr, FCY-sr, FCX+sr, FCY+sr,
-                     start=self.scan2_angle, extent=arc_ext,
-                     outline=self._ac(255, 100, 0, scan_a // 2), width=2, style="arc")
-
-        # ── outer tick marks ─────────────────────────────────────────────
-        t_out = int(FW * 0.530)
-        t_in  = int(FW * 0.505)
-        a_mk  = self._ac(0, 212, 255, 150)
-        for deg in range(0, 360, 6):
-            rad = math.radians(deg)
-            inn = t_in if deg % 30 == 0 else t_in + 6
-            c.create_line(FCX + t_out * math.cos(rad), FCY - t_out * math.sin(rad),
-                          FCX + inn  * math.cos(rad), FCY - inn  * math.sin(rad),
-                          fill=a_mk, width=1)
-
-        # ── crosshair ────────────────────────────────────────────────────
-        ch_r = int(FW * 0.55)
-        gap  = int(FW * 0.17)
-        ch_a = self._ac(0, 212, 255, int(self.halo_a * 0.50))
-        for x1, y1, x2, y2 in [
-                (FCX-ch_r, FCY, FCX-gap, FCY), (FCX+gap, FCY, FCX+ch_r, FCY),
-                (FCX, FCY-ch_r, FCX, FCY-gap), (FCX, FCY+gap, FCX, FCY+ch_r)]:
-            c.create_line(x1, y1, x2, y2, fill=ch_a, width=1)
-
-        # ── corner brackets ───────────────────────────────────────────────
-        blen = 24
-        bc   = self._ac(0, 212, 255, 200)
-        hl = FCX - int(FW*0.56); hr = FCX + int(FW*0.56)
-        ht = FCY - int(FW*0.56); hb = FCY + int(FW*0.56)
-        for bx, by, sdx, sdy in [(hl, ht, 1, 1), (hr, ht, -1, 1),
-                                   (hl, hb, 1, -1), (hr, hb, -1, -1)]:
-            c.create_line(bx, by, bx+sdx*blen, by, fill=bc, width=2)
-            c.create_line(bx, by, bx, by+sdy*blen, fill=bc, width=2)
-
-        # ── inner decorative circles ──────────────────────────────────────
-        for frac, a_mul in [(0.22, 1.0), (0.16, 0.6), (0.10, 0.35)]:
-            r2 = int(FW * frac)
-            ga = max(0, min(255, int(self.halo_a * a_mul)))
-            c.create_oval(FCX-r2, FCY-r2, FCX+r2, FCY+r2,
-                          outline=self._ac(0, 212, 255, ga), width=2)
-
-        # ── face / orb ───────────────────────────────────────────────────
+        # ── face / video — draw FIRST so HUD rings overlay on top ────────
         if self._has_face:
-            # advance video (no-op if path was a static image)
             if self._video_cap is not None:
                 pil_frame = self._next_video_frame()
             else:
                 pil_frame = self._face_pil
 
             if pil_frame is not None:
-                fw = int(FW * self.scale * 0.82)
-                # For video we always resize every frame; for static use cache
+                center_w = int(W * 0.56)
+                center_h = int(H * 0.72)
+                vw, vh = pil_frame.size
+                scale_f = max(center_w / vw, center_h / vh)
+                tw = int(vw * scale_f)
+                th = int(vh * scale_f)
                 if self._video_cap is not None:
-                    scaled = pil_frame.resize((fw, fw), Image.BILINEAR)
+                    scaled = pil_frame.resize((tw, th), Image.BILINEAR)
+                    ox = (tw - center_w) // 2
+                    oy = (th - center_h) // 2
+                    scaled = scaled.crop((ox, oy, ox + center_w, oy + center_h))
                     tk_img = ImageTk.PhotoImage(scaled)
-                    self._face_scale_cache = (self.scale, tk_img)
+                    self._face_scale_cache = (center_w, tk_img)
                 elif (self._face_scale_cache is None or
-                        abs(self._face_scale_cache[0] - self.scale) > 0.004):
-                    scaled = pil_frame.resize((fw, fw), Image.BILINEAR)
+                        self._face_scale_cache[0] != center_w):
+                    scaled = pil_frame.resize((tw, th), Image.BILINEAR)
+                    ox = (tw - center_w) // 2
+                    oy = (th - center_h) // 2
+                    scaled = scaled.crop((ox, oy, ox + center_w, oy + center_h))
                     tk_img = ImageTk.PhotoImage(scaled)
-                    self._face_scale_cache = (self.scale, tk_img)
+                    self._face_scale_cache = (center_w, tk_img)
                 c.create_image(FCX, FCY, image=self._face_scale_cache[1])
-        else:
-            orb_r = int(FW * 0.24 * self.scale)
-            for i in range(7, 0, -1):
-                r2   = int(orb_r * i / 7)
-                frac = i / 7
-                ga   = max(0, min(255, int(self.halo_a * 1.1 * frac)))
-                c.create_oval(FCX-r2, FCY-r2, FCX+r2, FCY+r2,
-                              fill=self._ac(0, int(65*frac), int(120*frac), ga),
-                              outline="")
-            c.create_text(FCX, FCY, text=SYSTEM_NAME,
-                          fill=self._ac(0, 212, 255, min(255, int(self.halo_a*2))),
-                          font=("Courier", 12, "bold"))
-
-        # ── radial data lines (JARVIS-style outward spokes) ───────────────
-        spoke_angles = [45, 135, 225, 315]
-        for ang in spoke_angles:
-            rad   = math.radians(ang)
-            r1    = int(FW * 0.56)
-            r2    = int(FW * 0.80)
-            sa    = self._ac(0, 212, 255, 60)
-            c.create_line(FCX + r1*math.cos(rad), FCY - r1*math.sin(rad),
-                          FCX + r2*math.cos(rad), FCY - r2*math.sin(rad),
-                          fill=sa, width=1, dash=(4, 4))
 
         # ── status text + waveform below reactor ─────────────────────────
         sy = FCY + int(FW * 0.56) + 18
@@ -874,11 +790,7 @@ class JarvisUI:
     def stop_speaking(self):
         self.speaking    = False
         self.status_text = "ONLINE"
-        # Rewind video so next reply starts from the beginning
-        if self._video_cap is not None:
-            import cv2 as _cv2
-            self._video_cap.set(_cv2.CAP_PROP_POS_FRAMES, 0)
-            self._face_pil = None   # force still-frame refresh on next draw
+        # Video continues playing from where it is — no rewind needed
 
     # ─────────────────────────────────────────────────────────────────────────
     #  API key setup
