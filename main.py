@@ -11,7 +11,13 @@ from google import genai
 from google.genai import types
 import time 
 from ui import JarvisUI
-from memory.memory_manager import load_memory, update_memory, format_memory_for_prompt
+from memory.memory_manager import (
+    load_memory,
+    update_memory,
+    update_tone,
+    format_memory_for_prompt,
+)
+from memory.memory_extractor import record_turn, flush_now
 
 from agent.task_queue import get_queue
 
@@ -31,6 +37,7 @@ from actions.code_helper      import code_helper
 from actions.dev_agent        import dev_agent
 from actions.web_search       import web_search as web_search_action
 from actions.computer_control import computer_control
+from actions.hand_gesture_control import hand_gesture_control
 
 def get_base_dir():
     if getattr(sys, "frozen", False):
@@ -66,75 +73,12 @@ def _load_system_prompt() -> str:
             "Never simulate or guess results — always call the appropriate tool."
         )
 
-_memory_turn_counter  = 0
-_memory_turn_lock     = threading.Lock()
-_MEMORY_EVERY_N_TURNS = 5
-_last_memory_input    = ""
-
-
-def _update_memory_async(user_text: str, jarvis_text: str) -> None:
-    """
-    Multilingual memory updater.
-    Model  : gemini-2.5-flash-lite (lowest cost)
-    Stage 1: Quick YES/NO check  → ~5 tokens output
-    Stage 2: Full extraction     → only if Stage 1 says YES
-    Result : ~80% fewer API calls vs original
-    """
-    global _memory_turn_counter, _last_memory_input
-
-    with _memory_turn_lock:
-        _memory_turn_counter += 1
-        current_count = _memory_turn_counter
-
-    if current_count % _MEMORY_EVERY_N_TURNS != 0:
-        return
-
-    text = user_text.strip()
-    if len(text) < 10:
-        return
-    if text == _last_memory_input:
-        return
-    _last_memory_input = text
-
-    try:
-        import google.generativeai as genai
-        genai.configure(api_key=_get_api_key())
-        model = genai.GenerativeModel("gemini-2.5-flash-lite")
-
-        check = model.generate_content(
-            f"Does this message contain personal facts about the user "
-            f"(name, age, city, job, hobby, relationship, birthday, preference)? "
-            f"Reply only YES or NO.\n\nMessage: {text[:300]}"
-        )
-        if "YES" not in check.text.upper():
-            return
-
-        raw = model.generate_content(
-            f"Extract personal facts from this message. Any language.\n"
-            f"Return ONLY valid JSON or {{}} if nothing found.\n"
-            f"Extract: name, age, birthday, city, job, hobbies, preferences, relationships, language.\n"
-            f"Skip: weather, reminders, search results, commands.\n\n"
-            f"Format:\n"
-            f'{{"identity":{{"name":{{"value":"..."}}}}}}, '
-            f'"preferences":{{"hobby":{{"value":"..."}}}}, '
-            f'"notes":{{"job":{{"value":"..."}}}}}}\n\n'
-            f"Message: {text[:500]}\n\nJSON:"
-        ).text.strip()
-
-        raw = re.sub(r"```(?:json)?", "", raw).strip().rstrip("`").strip()
-        if not raw or raw == "{}":
-            return
-
-        data = json.loads(raw)
-        if data:
-            update_memory(data)
-            print(f"[Memory] ✅ Updated: {list(data.keys())}")
-
-    except json.JSONDecodeError:
-        pass
-    except Exception as e:
-        if "429" not in str(e):
-            print(f"[Memory] ⚠️ {e}")
+# NOTE: Per-message memory extraction has been replaced by the batched
+# extractor in memory/memory_extractor.py — it uses a dedicated Gemini
+# API key ("memory_api_key" in config/api_keys.json) and analyzes the
+# conversation every 10 turns in a single call, discarding noise and
+# keeping only durable facts. Identity corrections still fire immediately
+# via that module's fast-path. See record_turn() calls below.
 
 
 TOOL_DECLARATIONS = [
@@ -358,16 +302,21 @@ TOOL_DECLARATIONS = [
     "description": (
         "Writes, edits, explains, runs, or self-builds code files. "
         "Use for ANY coding request: writing a script, fixing a file, "
-        "editing existing code, running a file, or building and testing automatically."
+        "editing existing code, running a file, or building and testing automatically. "
+        "Use action 'fix_on_screen' ONLY when the user explicitly asks to fix, rewrite, "
+        "or correct an error line directly ON SCREEN (e.g. 'fix that line on screen', "
+        "'rewrite the error line') — this physically takes control of the mouse and "
+        "keyboard to select and retype the line, so never use it for a plain question "
+        "or explanation."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action":      {"type": "STRING", "description": "write | edit | explain | run | build | auto (default: auto)"},
+            "action":      {"type": "STRING", "description": "write | edit | explain | run | build | screen_debug | optimize | fix_on_screen | auto (default: auto)"},
             "description": {"type": "STRING", "description": "What the code should do, or what change to make"},
             "language":    {"type": "STRING", "description": "Programming language (default: python)"},
             "output_path": {"type": "STRING", "description": "Where to save the file (full path or filename)"},
-            "file_path":   {"type": "STRING", "description": "Path to existing file for edit / explain / run / build"},
+            "file_path":   {"type": "STRING", "description": "Path to existing file for edit / explain / run / build / fix_on_screen"},
             "code":        {"type": "STRING", "description": "Raw code string for explain"},
             "args":        {"type": "STRING", "description": "CLI arguments for run/build"},
             "timeout":     {"type": "INTEGER", "description": "Execution timeout in seconds (default: 30)"},
@@ -470,6 +419,26 @@ TOOL_DECLARATIONS = [
         },
         "required": ["origin", "destination", "date"]
     }
+},
+{
+    "name": "hand_gesture_control",
+    "description": (
+        "Controls the mouse and computer using hand gestures detected via the webcam. "
+        "Use when the user says 'gesture control', 'hand control', 'control mouse with hand', "
+        "'start gesture mode', 'stop gesture', 'gesture status', or any similar phrase. "
+        "Gestures: one finger = move mouse, two fingers = click, "
+        "open palm up/down = scroll, open palm wave left/right = switch windows."
+    ),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "action": {
+                "type": "STRING",
+                "description": "start | stop | status  (default: start)"
+            }
+        },
+        "required": []
+    }
 }
 ]
 
@@ -481,15 +450,6 @@ class JarvisLive:
         self.audio_in_queue = None
         self.out_queue      = None
         self._loop          = None
-
-        from actions.screen_watcher import ScreenWatcher
-        self._screen_watcher = ScreenWatcher(
-            session_getter=lambda: self.session,
-            speak_fn=self.speak,
-            interval=3.0
-        )
-        self._screen_watcher._loop_ref = self._loop
-        self.screen_watcher.start()
 
     def speak(self, text: str):
         """Thread-safe speak — any thread can call this."""
@@ -672,14 +632,41 @@ class JarvisLive:
                     )
                 result = r or "Search completed."
             elif name == "computer_control":
-                r = await loop.run_in_executor(
-                    None, lambda: computer_control(parameters=args, player=self.ui)
-                )
-                result = r or "Done."
+                # If the model asks for user_data, read from long_term.json
+                # instead of letting the action module return random/fake data.
+                if args.get("action") == "user_data":
+                    field    = args.get("field", "name").lower()
+                    mem      = load_memory()
+                    identity = mem.get("identity", {})
+                    notes    = mem.get("notes", {})
+                    field_map = {
+                        "name":  identity.get("name",  {}).get("value"),
+                        "age":   identity.get("age",   {}).get("value"),
+                        "city":  identity.get("city",  {}).get("value"),
+                        "email": notes.get("email",    {}).get("value"),
+                        "job":   notes.get("job",      {}).get("value"),
+                    }
+                    value = field_map.get(field)
+                    if value:
+                        result = value
+                        print(f"[JARVIS] 🧠 user_data[{field}] → {value} (from memory)")
+                    else:
+                        result = f"I don\'t have your {field} stored yet, sir."
+                else:
+                    r = await loop.run_in_executor(
+                        None, lambda: computer_control(parameters=args, player=self.ui)
+                    )
+                    result = r or "Done."
 
             elif name == "flight_finder":
                 r = await loop.run_in_executor(
                     None, lambda: flight_finder(parameters=args, player=self.ui)
+                )
+                result = r or "Done."
+
+            elif name == "hand_gesture_control":
+                r = await loop.run_in_executor(
+                    None, lambda: hand_gesture_control(parameters=args, player=self.ui)
                 )
                 result = r or "Done."
 
@@ -707,6 +694,11 @@ class JarvisLive:
         if not self._loop or not self.session:
             self.ui.write_log("SYS: Not connected yet — please wait.")
             return
+
+        # Feed typed input to tone engine too (zero API cost)
+        if text and len(text.strip()) > 3:
+            update_tone(text.strip())
+
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"parts": [{"text": text}]},
@@ -785,11 +777,13 @@ class JarvisLive:
                             out_buf = []
 
                             if full_in and len(full_in) > 5:
-                                threading.Thread(
-                                    target=_update_memory_async,
-                                    args=(full_in, full_out),
-                                    daemon=True
-                                ).start()
+                                # Tone detection — runs inline, costs 0 API calls
+                                update_tone(full_in)
+
+                                # Batched memory extraction — adds to rolling buffer,
+                                # fires ONE API call (dedicated memory key) every 10 turns.
+                                # Identity corrections bypass the batch and fire immediately.
+                                record_turn(full_in, full_out)
 
                     if response.tool_call:
                         fn_responses = []
@@ -872,6 +866,9 @@ def main():
             asyncio.run(jarvis.run())
         except KeyboardInterrupt:
             print("\n🔴 Shutting down...")
+        finally:
+            # Flush any partial batch (<10 turns) so it isn't lost on exit
+            flush_now()
 
     threading.Thread(target=runner, daemon=True).start()
     ui.root.mainloop()
