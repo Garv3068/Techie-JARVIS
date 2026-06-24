@@ -1,9 +1,10 @@
-
 import subprocess
 import sys
 import json
 import re
 import time
+import io
+import difflib
 from pathlib import Path
 
 
@@ -508,6 +509,274 @@ Be specific and actionable. If you see an error message, quote it exactly."""
         return f"Screen analysis failed: {e}"
 
 
+def _take_screenshot_image():
+    """Like _take_screenshot, but returns the PIL Image in memory (no disk write)."""
+    try:
+        import pyautogui
+        return pyautogui.screenshot()
+    except Exception as e:
+        print(f"[Code] ⚠️ Screenshot failed: {e}")
+        return None
+
+
+def _image_bytes(img, fmt: str = "PNG") -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def _similarity(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, (a or "").strip(), (b or "").strip()).ratio()
+
+
+def _ask_vision_json(prompt: str, image_bytes: bytes, mime: str = "image/png") -> dict:
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=_get_api_key())
+        contents = [types.Part.from_bytes(data=image_bytes, mime_type=mime), prompt]
+        response = client.models.generate_content(model="gemini-2.5-flash", contents=contents)
+        raw = _clean_code(response.text)
+        return json.loads(raw)
+    except json.JSONDecodeError as e:
+        return {"error": f"Could not parse model response: {e}"}
+    except Exception as e:
+        return {"error": f"Vision request failed: {e}"}
+
+
+def _locate_error_on_screen(user_request: str, file_content: str = "") -> dict:
+    """
+    Two-pass screen localization:
+      1. Rough pass on the full screenshot finds WHICH line and roughly WHERE
+         (locating a region is reliable even on a downscaled full-screen image).
+      2. A tight, 3x-upscaled crop of just that line is re-read precisely —
+         this is what actually fixes small-font misreads like '[' vs '('
+         that happen when the model only sees a tiny strip of a full-screen image.
+
+    Returns:
+        {"found": true,  "line_text": "...", "fixed_line": "...", "box_2d": [ymin, xmin, ymax, xmax]}
+        {"found": false, "reason": "..."}
+    """
+    img = _take_screenshot_image()
+    if img is None:
+        return {"found": False, "reason": "Could not take a screenshot. Is PyAutoGUI installed?"}
+
+    screen_w, screen_h = img.size
+    context = (
+        f"\n\nFor reference, here is the related file's current content:\n```\n{file_content[:4000]}\n```"
+        if file_content else ""
+    )
+
+    pass1_prompt = f"""You are looking at a screenshot of the user's screen (likely a code
+editor, IDE, or terminal showing an error).
+
+User's request: {user_request}{context}
+
+Find the SINGLE line of code causing the problem (a syntax error, a bug, the
+line referenced in an error message/traceback, or the line the user describes).
+Don't try to transcribe it precisely yet — just locate it.
+
+Return ONLY JSON, no markdown:
+{{"found": true, "box_2d": [ymin, xmin, ymax, xmax]}}
+box_2d = bounding box of that line, integers 0-1000 normalized to image size,
+[0,0,0,0] = top-left corner, [1000,1000,1000,1000] = bottom-right corner.
+If you can't confidently identify one line: {{"found": false, "reason": "why"}}
+
+JSON:"""
+
+    pass1 = _ask_vision_json(pass1_prompt, _image_bytes(img))
+    if pass1.get("error"):
+        return {"found": False, "reason": pass1["error"]}
+    if not pass1.get("found"):
+        return {"found": False, "reason": pass1.get("reason", "No clear error found.")}
+
+    box = pass1.get("box_2d")
+    if not box or len(box) != 4:
+        return {"found": False, "reason": "Model didn't return a usable location."}
+
+    ymin, xmin, ymax, xmax = box
+    pad_x = max(10, int(screen_w * 0.015))
+    pad_y = max(6,  int(screen_h * 0.01))
+    left   = max(0, int(xmin / 1000 * screen_w) - pad_x)
+    right  = min(screen_w, int(xmax / 1000 * screen_w) + pad_x)
+    top    = max(0, int(ymin / 1000 * screen_h) - pad_y)
+    bottom = min(screen_h, int(ymax / 1000 * screen_h) + pad_y)
+
+    if right <= left or bottom <= top:
+        return {"found": False, "reason": "Located region was invalid."}
+
+    crop = img.crop((left, top, right, bottom))
+    crop = crop.resize((crop.width * 3, crop.height * 3))  # upscale → far more pixels per character
+
+    pass2_prompt = f"""This is a zoomed-in crop of ONE line of code from the user's screen.
+Read the EXACT text character for character. Pay close attention to brackets
+'[' ']' vs parentheses '(' ')', quotes, and operators — these are the easiest
+things to misread at small sizes, and getting them wrong changes the meaning
+of the line entirely.{context}
+
+User's request: {user_request}
+
+Return ONLY JSON, no markdown:
+{{"line_text": "exact current text of the line, including leading whitespace",
+  "fixed_line": "corrected replacement line, with the SAME leading whitespace"}}
+
+JSON:"""
+
+    pass2 = _ask_vision_json(pass2_prompt, _image_bytes(crop))
+    if pass2.get("error") or "line_text" not in pass2 or "fixed_line" not in pass2:
+        return {"found": False, "reason": pass2.get("error", "Could not precisely read the line.")}
+
+    return {
+        "found": True,
+        "line_text": pass2["line_text"],
+        "fixed_line": pass2["fixed_line"],
+        "box_2d": box,
+    }
+
+
+def _fix_on_screen_action(description: str, file_path: str, player=None, speak=None) -> str:
+    """
+    Locates an erroneous line currently visible on screen, physically
+    selects it with the mouse + keyboard, VERIFIES the selection actually
+    matches the expected line before touching anything, then pastes the
+    corrected line in place.
+
+    IMPORTANT: this moves the real mouse and sends real keystrokes to
+    whatever window currently has focus — make sure the target editor
+    window is visible and focused before calling this. PyAutoGUI's
+    fail-safe is left enabled: slam the mouse into a screen corner to
+    abort mid-action if it's about to do the wrong thing.
+    """
+    try:
+        import pyautogui
+    except ImportError:
+        return "PyAutoGUI is not installed, sir. Run: pip install pyautogui"
+
+    try:
+        import pyperclip
+        clipboard_ok = True
+    except ImportError:
+        pyperclip = None
+        clipboard_ok = False
+
+    user_request = description or "Find the error on screen and fix it."
+
+    file_content = ""
+    if file_path:
+        file_content, err = _read_file(file_path)
+        if err:
+            print(f"[Code] ⚠️ Could not read file for context: {err}")
+            file_content = ""
+
+    if player:
+        player.write_log("[Code] Scanning screen for the error...")
+    if speak:
+        speak("Looking at the screen now, sir.")
+
+    result = _locate_error_on_screen(user_request, file_content)
+
+    if not result.get("found"):
+        reason = result.get("reason", "I could not find a clear error on screen.")
+        msg = f"I couldn't locate the error on screen, sir. {reason}"
+        if speak: speak(msg)
+        return msg
+
+    line_text  = result.get("line_text", "")
+    fixed_line = result.get("fixed_line", "")
+    box        = result.get("box_2d")
+
+    if not fixed_line or not box or len(box) != 4:
+        msg = "I found a possible error but didn't get a usable fix or screen location, sir."
+        if speak: speak(msg)
+        return msg
+
+    ymin, xmin, ymax, xmax = box
+    screen_w, screen_h = pyautogui.size()
+    x_click = int(((xmin + 5) / 1000) * screen_w)
+    y_click = int(((ymin + ymax) / 2 / 1000) * screen_h)
+
+    if player:
+        player.write_log(f"[Code] Believed error: '{line_text.strip()[:60]}' — clicking in to confirm...")
+
+    try:
+        pyautogui.moveTo(x_click, y_click, duration=0.3)
+        pyautogui.click()
+        time.sleep(0.2)
+        pyautogui.click()  # a second click helps some apps register focus reliably
+        time.sleep(0.15)
+
+        pyautogui.press("home")
+        pyautogui.keyDown("shift")
+        pyautogui.press("end")
+        pyautogui.keyUp("shift")
+        time.sleep(0.1)
+
+        # CRITICAL: verify we actually selected the right line BEFORE
+        # overwriting anything. Without this, a missed click or a focus
+        # issue can silently no-op (or worse, edit the wrong place) while
+        # still reporting success.
+        selected_text = None
+        if clipboard_ok:
+            try:
+                pyperclip.copy("")  # clear first so a failed copy can't show stale data
+                pyautogui.hotkey("ctrl", "c")
+                time.sleep(0.15)
+                selected_text = pyperclip.paste()
+            except Exception:
+                selected_text = None
+
+        if clipboard_ok:
+            if not selected_text or not selected_text.strip():
+                msg = (
+                    "I clicked on screen but didn't actually select any text there, sir — "
+                    "nothing was changed. The target window may not have had focus, or the "
+                    "click landed outside the editable area."
+                )
+                if speak: speak(msg)
+                return msg
+
+            if line_text and _similarity(selected_text, line_text) < 0.5:
+                msg = (
+                    f"I clicked but the selected text doesn't match what I expected, sir — "
+                    f"nothing was changed.\nExpected: {line_text.strip()}\n"
+                    f"Actually selected: {selected_text.strip()}"
+                )
+                if speak: speak(msg)
+                return msg
+
+        # Replace the (now-verified) selection
+        if clipboard_ok:
+            pyperclip.copy(fixed_line)
+            pyautogui.hotkey("ctrl", "v")
+        else:
+            pyautogui.write(fixed_line, interval=0.02)
+
+        time.sleep(0.2)
+
+    except Exception as e:
+        msg = f"Found the error but mouse/keyboard control failed: {e}"
+        if speak: speak(msg)
+        return msg
+
+    print(f"[Code] ✅ Rewrote line on screen: '{line_text.strip()[:60]}' → '{fixed_line.strip()[:60]}'")
+
+    caveat = (
+        ""
+        if clipboard_ok else
+        "\n(Install pyperclip — pip install pyperclip — to enable selection "
+        "verification and more reliable pasting; typing without it is less reliable.)"
+    )
+    if speak: speak("Done. I rewrote the line on screen, sir.")
+    return (
+        f"Fixed it on screen, sir.\n"
+        f"Was: {line_text.strip()}\n"
+        f"Now: {fixed_line.strip()}\n\n"
+        f"Note: this only edits what's visible in the editor — save the file "
+        f"(e.g. Ctrl+S) if you want to keep the change.{caveat}"
+    )
+
+
 def code_helper(
     parameters: dict,
     response=None,
@@ -519,14 +788,20 @@ def code_helper(
     Called from main.py.
 
     parameters:
-        action      : write | edit | explain | run | build | screen_debug | optimize | auto
+        action      : write | edit | explain | run | build | screen_debug | optimize | fix_on_screen | auto
         description : What the code should do / what change to make / what problem to analyze
         language    : Programming language (default: python)
         output_path : Where to save — user specifies full path or filename
-        file_path   : Path to existing file (edit / explain / run / build / optimize)
+        file_path   : Path to existing file (edit / explain / run / build / optimize / fix_on_screen)
         code        : Raw code string (explain/optimize without a file)
         args        : CLI argument list for run/build
         timeout     : Execution timeout in seconds (default: 30)
+
+    fix_on_screen: locates the erroneous line currently visible on screen,
+    selects it with the mouse/keyboard, and retypes the corrected line in
+    place. Only triggers on an EXPLICIT request to fix/rewrite something
+    on screen (not via auto-detection) since it physically controls the
+    mouse and keyboard.
     """
     p           = parameters or {}
     action      = p.get("action", "auto").lower().strip()
@@ -567,5 +842,8 @@ def code_helper(
     elif action == "screen_debug":
         return _screen_debug_action(description, file_path, player, speak)
 
+    elif action == "fix_on_screen":
+        return _fix_on_screen_action(description, file_path, player, speak)
+
     else:
-        return f"Unknown action: '{action}'. Use write, edit, explain, run, build, optimize, or screen_debug."
+        return f"Unknown action: '{action}'. Use write, edit, explain, run, build, optimize, screen_debug, or fix_on_screen."
