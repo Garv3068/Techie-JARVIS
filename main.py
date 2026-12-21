@@ -1,25 +1,23 @@
 import asyncio
 import threading
 import json
-import re
 import sys
+import time
 import traceback
 from pathlib import Path
 
 import pyaudio
 from google import genai
 from google.genai import types
-import time 
 from ui import JarvisUI
 from memory.memory_manager import (
     load_memory,
-    update_memory,
     update_tone,
     format_memory_for_prompt,
 )
 from memory.memory_extractor import record_turn, flush_now
-
-from agent.task_queue import get_queue
+from memory.conversation_manager import build_context_block, get_active
+from vision.engine import VisionEngine, VisionError
 
 from actions.flight_finder import flight_finder
 from actions.open_app         import open_app
@@ -38,6 +36,7 @@ from actions.dev_agent        import dev_agent
 from actions.web_search       import web_search as web_search_action
 from actions.computer_control import computer_control
 from actions.hand_gesture_control import hand_gesture_control
+from actions.draw_on_screen import draw_on_screen
 
 def get_base_dir():
     if getattr(sys, "frozen", False):
@@ -57,9 +56,6 @@ CHUNK_SIZE          = 1024
 pya = pyaudio.PyAudio()
 
 def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
-    
     with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
         return json.load(f)["gemini_api_key"]
 
@@ -421,6 +417,45 @@ TOOL_DECLARATIONS = [
     }
 },
 {
+    "name": "draw_on_screen",
+    "description": (
+        "General drawing tool. Draws or writes ANYTHING on the user's desktop (surface=screen) or on the "
+        "live webcam picture (surface=camera), and edits it afterwards. "
+        "Examples: 'draw a cube' / 'now make it taller' (action=modify); 'write HELLO on screen'; "
+        "'label me as Garv on camera' (surface=camera, shape=label, text=Garv, anchor=face - the tag follows his face); "
+        "'put a spinning cube on my head' (anchor=face:above, spin=60); 'take a photo' (action=snapshot); "
+        "'clear' / 'close'. "
+        "Shapes: cube, box, pyramid, cylinder, cone, sphere, mesh (custom 3D from vertices/edges/faces), line, arrow, "
+        "rect, square, circle, ellipse, triangle, polygon, polyline, text, label, frame. "
+        "For follow-ups ALWAYS use action=modify on the existing object, never draw a copy. "
+        "For several objects at once or anything not covered, send ops: a JSON list of objects with these same fields. "
+        "Sizes are pixels, x/y are percent of the screen. The result reports current dimensions."
+    ),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "action":  {"type": "STRING",  "description": "draw (default), modify, remove, clear, list, snapshot or close"},
+            "surface": {"type": "STRING",  "description": "screen (default) or camera"},
+            "shape":   {"type": "STRING",  "description": "Shape to draw, e.g. cube, label"},
+            "name":    {"type": "STRING",  "description": "Optional name of the object to create or modify"},
+            "color":   {"type": "STRING",  "description": "Colour name or hex"},
+            "text":    {"type": "STRING",  "description": "Text for shape=text or label"},
+            "anchor":  {"type": "STRING",  "description": "camera only: face, or face:above / face:below / face:left / face:right / face:center"},
+            "x":       {"type": "NUMBER",  "description": "Horizontal position in percent, 50 is centre"},
+            "y":       {"type": "NUMBER",  "description": "Vertical position in percent, 50 is centre"},
+            "width":   {"type": "NUMBER",  "description": "Width in pixels"},
+            "height":  {"type": "NUMBER",  "description": "Height in pixels"},
+            "depth":   {"type": "NUMBER",  "description": "Depth in pixels (3D shapes)"},
+            "scale":   {"type": "NUMBER",  "description": "modify: multiply all dimensions, 2 = twice as big"},
+            "solid":   {"type": "BOOLEAN", "description": "Filled and shaded instead of wireframe"},
+            "spin":    {"type": "NUMBER",  "description": "Degrees per second to spin a 3D shape, 0 stops"},
+            "ops":     {"type": "STRING",  "description": "JSON list of objects, each with the fields of this tool, applied in order (scenes, several things at once)"},
+            "extra":   {"type": "STRING",  "description": "JSON object for advanced fields: rotation_x/y/z, dx, dy, x2, y2, size, width_scale, height_scale, depth_scale, line_width, points (flat percent list), vertices, edges, faces, bracket, animate"}
+        },
+        "required": []
+    }
+},
+{
     "name": "hand_gesture_control",
     "description": (
         "Controls the mouse and computer using hand gestures detected via the webcam. "
@@ -451,6 +486,17 @@ class JarvisLive:
         self.out_queue      = None
         self._loop          = None
 
+        # ── Techie Vision engine + per-conversation in-memory image cache ──
+        # The cache is never written to disk — the conversation transcript
+        # (analysis text) is what persists, so follow-up questions keep
+        # their image context without storing image binaries.
+        try:
+            self.vision      = VisionEngine()
+        except Exception as e:
+            print(f"[Vision] ⚠️ engine init failed: {e}")
+            self.vision = None
+        self._vision_ctx = {}   # conversation id -> {bytes, mime, filename}
+
     def speak(self, text: str):
         """Thread-safe speak — any thread can call this."""
         if not self._loop or not self.session:
@@ -480,10 +526,16 @@ class JarvisLive:
             f"If user says 'in 2 minutes', add 2 minutes to this time.\n\n"
         )
 
+        # ── active-conversation context (per-chat memory) ───────────────
+        conv_ctx = build_context_block(get_active())
+
         if mem_str:
             sys_prompt = time_ctx + mem_str + "\n\n" + sys_prompt
         else:
             sys_prompt = time_ctx + sys_prompt
+
+        if conv_ctx:
+            sys_prompt = sys_prompt + "\n\n" + conv_ctx
 
         return types.LiveConnectConfig(
             response_modalities=["AUDIO"],
@@ -497,6 +549,21 @@ class JarvisLive:
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
                         voice_name="Charon" 
                     )
+                )
+            ),
+            # Wait for the user to finish the FULL instruction before the
+            # model starts responding — LOW end-of-speech sensitivity plus
+            # a longer required silence gap means normal mid-sentence
+            # pauses (breathing, "umm", thinking) don't get treated as the
+            # end of the turn. LOW start-of-speech sensitivity likewise
+            # avoids the turn being kicked off by stray noise.
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    disabled=False,
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    prefix_padding_ms=100,
+                    silence_duration_ms=900,
                 )
             ),
         )
@@ -664,6 +731,12 @@ class JarvisLive:
                 )
                 result = r or "Done."
 
+            elif name == "draw_on_screen":
+                r = await loop.run_in_executor(
+                    None, lambda: draw_on_screen(parameters=args, player=self.ui)
+                )
+                result = r or "Done."
+
             elif name == "hand_gesture_control":
                 r = await loop.run_in_executor(
                     None, lambda: hand_gesture_control(parameters=args, player=self.ui)
@@ -684,6 +757,28 @@ class JarvisLive:
             name=name,
             response={"result": result}
         )
+
+    def _on_conversation_changed(self, cid=None):
+        """
+        Called (from a daemon thread) when the user switches or deletes the
+        active conversation. Closes the live session; the outer run() loop
+        reconnects within ~3 s and rebuilds the system prompt with the new
+        conversation's transcript as context.
+        """
+        sess = self.session
+        self.session = None
+        if sess is None:
+            return
+        # keep the in-memory image cache bounded (one entry per conversation)
+        if len(self._vision_ctx) > 4:
+            self._vision_ctx.pop(next(iter(self._vision_ctx)))
+        print(f"[JARVIS] 🔄 conversation changed → restarting live session (ctx: {cid})")
+        try:
+            # Close from the event loop so the context manager exits cleanly.
+            asyncio.run_coroutine_threadsafe(sess.__aexit__(None, None, None),
+                                             self._loop).result(timeout=5)
+        except Exception as e:
+            print(f"[JARVIS] ⚠️ session close during switch: {e}")
 
     def send_text_command(self, text: str):
         """
@@ -706,6 +801,84 @@ class JarvisLive:
             ),
             self._loop,
         )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    #  Techie Vision — image analysis pipeline (worker-thread entry)
+    # ─────────────────────────────────────────────────────────────────────────
+    def _handle_vision(self, question, image_bytes, mime_type, filename):
+        """
+        Analyze an uploaded image (or a follow-up that reuses the cached
+        image of the current conversation) and deliver the result through
+        the normal chat pipeline: log it, persist it, speak a brief, and
+        restart the live session so follow-ups inherit the image context.
+        """
+        cid = get_active()
+        if image_bytes is not None:
+            self._vision_ctx[cid] = {
+                "bytes": image_bytes, "mime": mime_type, "filename": filename}
+        ctx = self._vision_ctx.get(cid)
+        if ctx is None or self.vision is None:
+            self.ui.show_vision_error(
+                "No image attached — attach an image first, sir.")
+            return
+        if self.vision is None:
+            self.ui.show_vision_error("Vision engine failed to initialise.")
+            return
+
+        self.ui.set_vision_state("analyzing")
+        try:
+            result = self.vision.analyze(ctx["bytes"], question, ctx["mime"])
+        except VisionError as e:
+            print(f"[Vision] ⚠️ {e.kind}: {e.message}")
+            self.ui.show_vision_error(e.message)
+            return
+        except Exception as e:
+            print(f"[Vision] ⚠️ unexpected: {e}")
+            self.ui.show_vision_error(f"Analysis failed: {e}")
+            return
+
+        # response lands in the existing chat UI and conversation store
+        self.ui.write_log(f"Jarvis: {result}")
+        self.ui.set_vision_state("complete")
+
+        # Restart the live session FIRST so its system prompt picks up the
+        # stored transcript (which now includes this analysis) as image
+        # context — follow-ups like "how do I fix it?" then resolve "it"
+        # without requiring the image to be re-uploaded.
+        self._restart_for_context(cid)
+        # Speak a short version once the new session is live, so the
+        # restart never cuts the spoken analysis off.
+        self._speak_when_ready(self._brief(result))
+
+    @staticmethod
+    def _brief(text: str) -> str:
+        """First sentence-ish of the analysis, for spoken delivery."""
+        t = " ".join(str(text or "").split())
+        if len(t) <= 240:
+            return t
+        head = t[:240]
+        cut = max(head.rfind(". "), head.rfind("! "), head.rfind("? "))
+        return (head[:cut + 1] if cut > 60 else head) + " …"
+
+    def _restart_for_context(self, cid):
+        try:
+            self._on_conversation_changed(cid)
+        except Exception as e:
+            print(f"[Vision] ⚠️ context restart failed: {e}")
+
+    def _speak_when_ready(self, text, timeout=25):
+        if not text:
+            return
+
+        def wait_and_speak():
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                if self.session is not None and self._loop is not None:
+                    self.speak(text)
+                    return
+                time.sleep(0.5)
+
+        threading.Thread(target=wait_and_speak, daemon=True).start()
 
     async def _send_realtime(self):
         while True:
@@ -842,6 +1015,13 @@ class JarvisLive:
                     print("[JARVIS] ✅ Connected.")
                     self.ui.write_log("JARVIS online.")
                     self.ui.set_text_command_callback(self.send_text_command)
+                    self.ui.set_vision_command_callback(self._handle_vision)
+
+                    # When the user switches conversations, close the live
+                    # session — the reconnect loop rebuilds the prompt with
+                    # the newly active conversation's transcript.
+                    self.ui.set_conversation_change_callback(
+                        self._on_conversation_changed)
 
                     tg.create_task(self._send_realtime())
                     tg.create_task(self._listen_audio())
@@ -856,7 +1036,7 @@ class JarvisLive:
             await asyncio.sleep(3)
 
 def main():
-    ui = JarvisUI("face.png")
+    ui = JarvisUI("JARVIS_FACE.mp4")
 
     def runner():
         ui.wait_for_api_key()

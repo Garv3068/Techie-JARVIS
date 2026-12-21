@@ -15,7 +15,6 @@ Speak naturally — it listens, understands context, responds with a human-like 
 
 Designed for speed, autonomy, and real-world usability.
 
-
 ## 🚀 Capabilities
 
 * **Real-time voice interaction** — Natural conversation with instant response

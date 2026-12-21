@@ -2,6 +2,7 @@ pyaudio
 google-genai
 google-generativeai
 pillow
+tkinterdnd2  # optional: drag & drop images into the chat
 requests
 beautifulsoup4
 playwright
@@ -17,3 +18,6 @@ pycaw
 win10toast
 duckduckgo-search
 youtube-transcript-api
+pywebview
+PyQt6
+PyQt6-WebEngine

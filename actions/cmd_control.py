@@ -178,8 +178,9 @@ def _find_hardcoded(task: str) -> tuple[str | None, str]:
 BLOCKED_PATTERNS = [
     # Deletion
     r"\brm\s+-rf\b", r"\brmdir\s+/s\b", r"\bdel\s+/[fqs]",
-    # Disk / partition
-    r"\bformat\b", r"\bdiskpart\b", r"\bfdisk\b",
+    # Disk / partition — must be "format <drive>:" (actual disk format),
+    # not PowerShell's harmless Format-Table / Format-List / Format-Wide cmdlets
+    r"\bformat\s+[a-z]:", r"\bdiskpart\b", r"\bfdisk\b",
     # Registry
     r"\breg\s+(delete|add)\b", r"\bbcdedit\b",
     # User management

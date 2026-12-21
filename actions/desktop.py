@@ -33,9 +33,11 @@ BLOCKED_KEYWORDS = [
     "os.remove", "shutil.rmtree", "shutil.rm",
     "subprocess.run", "subprocess.Popen", "subprocess.call",
     "os.system", "exec(", "eval(",
-    "import os", "import subprocess",
+    "import os", "import subprocess", "import ctypes",
     "__import__", "open(",
     "sys.exit", "quit()",
+    "windll", "cdll", "oledll", "pydll",  # ctypes DLL-loading entry points
+    "__", "getattr", "setattr", "globals(", "locals(", "vars(",
 ]
 
 

@@ -109,17 +109,28 @@ def _build_google_flights_url(
     }
     cabin_code = cabin_map.get(cabin.lower(), "1")
 
+    # cabin_code isn't usable as a URL param on the plain /travel/flights
+    # search endpoint, but the query string itself is parsed as natural
+    # language by Google Flights, so cabin + passenger count need to be
+    # folded into the text or they're silently ignored.
+    extras = []
+    if passengers and passengers > 1:
+        extras.append(f"for+{passengers}+passengers")
+    if cabin_code != "1":
+        extras.append(f"in+{cabin.lower()}+class")
+    extra_str = ("+" + "+".join(extras)) if extras else ""
+
     base = "https://www.google.com/travel/flights"
 
     if return_date:
         url = (
             f"{base}?q=Flights+from+{origin}+to+{destination}"
-            f"+on+{date}+returning+{return_date}"
+            f"+on+{date}+returning+{return_date}{extra_str}"
             f"&curr=TRY"
         )
     else:
         url = (
-            f"{base}?q=Flights+from+{origin}+to+{destination}+on+{date}"
+            f"{base}?q=Flights+from+{origin}+to+{destination}+on+{date}{extra_str}"
             f"&curr=TRY"
         )
 

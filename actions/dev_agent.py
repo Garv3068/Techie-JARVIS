@@ -1,51 +1,101 @@
-
 import subprocess
 import sys
 import json
 import re
 import time
+import threading
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 
 def get_base_dir():
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
     return Path(__file__).resolve().parent.parent
 
-BASE_DIR           = get_base_dir()
-API_CONFIG_PATH    = BASE_DIR / "config" / "api_keys.json"
-PROJECTS_DIR       = Path.home() / "Desktop" / "JarvisProjects"
-MAX_FIX_ATTEMPTS   = 4
-MODEL_PLANNER      = "gemini-2.5-flash"
-MODEL_WRITER       = "gemini-2.5-flash-lite"
+
+BASE_DIR         = get_base_dir()
+API_CONFIG_PATH  = BASE_DIR / "config" / "api_keys.json"
+PROJECTS_DIR     = Path.home() / "Desktop" / "JarvisProjects"
+
+MAX_FIX_ATTEMPTS    = 4
+MAX_WRITE_WORKERS    = 6      # files are written concurrently, capped
+RATE_LIMIT_RETRIES   = 3      # transient 429s are retried before giving up
+RATE_LIMIT_BACKOFF_S = 5      # base backoff, multiplied by attempt number
+
+# Antigravity (Google's agentic coding IDE) runs on Gemini 3 Pro under the
+# hood, so we use that same model for both planning and writing here. One
+# strong model needs fewer self-fix passes than juggling a flash planner +
+# a flash-lite writer, which more than offsets the per-call cost.
+# Auth uses a dedicated "code_api_key" (same config file as gemini_api_key)
+# so dev-agent traffic never competes with / drains the main assistant key.
+MODEL_NAME = "antigravity"
+
+# Precompiled once instead of on every call.
+_CODE_FENCE_OPEN  = re.compile(r"^```[a-zA-Z]*\n?")
+_CODE_FENCE_CLOSE = re.compile(r"\n?```$")
+_RATE_LIMIT_RE    = re.compile(r"429|quota", re.IGNORECASE)
+_ERROR_SIGNAL_RE  = re.compile(
+    r"error|exception|traceback|syntaxerror|nameerror|typeerror|importerror|stderr|failed",
+    re.IGNORECASE,
+)
+
+_config_lock  = threading.Lock()
+_model_lock   = threading.Lock()
+_log_lock     = threading.Lock()
+_CONFIG_CACHE: dict | None = None
+_MODEL_CACHE: dict = {}
+
+
+class RateLimitError(Exception):
+    pass
+
+
+def _load_config() -> dict:
+    """Read api_keys.json once per process instead of on every model call."""
+    global _CONFIG_CACHE
+    if _CONFIG_CACHE is None:
+        with _config_lock:
+            if _CONFIG_CACHE is None:
+                with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
+                    _CONFIG_CACHE = json.load(f)
+    return _CONFIG_CACHE
 
 
 def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    return _load_config()["code_api_key"]
 
 
-def _get_model(model_name: str):
-    import google.generativeai as genai
-    genai.configure(api_key=_get_api_key())
-    return genai.GenerativeModel(model_name)
+def _get_model(model_name: str = MODEL_NAME):
+    """Cached, thread-safe model handle — authenticate only once per process."""
+    if model_name not in _MODEL_CACHE:
+        with _model_lock:
+            if model_name not in _MODEL_CACHE:
+                import google.generativeai as genai
+                genai.configure(api_key=_get_api_key())
+                _MODEL_CACHE[model_name] = genai.GenerativeModel(
+                    model_name,
+                    generation_config={
+                        "temperature": 0.2,  # deterministic code -> fewer fix loops
+                    },
+                )
+    return _MODEL_CACHE[model_name]
 
 
 def _clean_code(text: str) -> str:
     text = text.strip()
-    text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
-    text = re.sub(r"\n?```$", "", text)
+    text = _CODE_FENCE_OPEN.sub("", text)
+    text = _CODE_FENCE_CLOSE.sub("", text)
     return text.strip()
 
 
-def _clean_json(text: str) -> str:
-    text = text.strip()
-    text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
-    text = re.sub(r"\n?```$", "", text)
-    return text.strip()
+# JSON payloads come back fenced exactly like code, so reuse the same cleaner
+# instead of maintaining a byte-for-byte duplicate function.
+_clean_json = _clean_code
 
 
 def _is_rate_limit(error: Exception) -> bool:
-    return "429" in str(error) or "quota" in str(error).lower()
+    return bool(_RATE_LIMIT_RE.search(str(error)))
 
 
 def _get_interpreter(path: Path) -> list[str] | None:
@@ -61,22 +111,37 @@ def _get_interpreter(path: Path) -> list[str] | None:
 
 
 def _has_error(output: str) -> bool:
-    if "timed out" in output.lower():
+    low = output.lower()
+    if "timed out" in low:
         return False
-    signals = ["error", "exception", "traceback", "syntaxerror",
-               "nameerror", "typeerror", "importerror", "stderr", "failed"]
-    return any(s in output.lower() for s in signals)
+    return bool(_ERROR_SIGNAL_RE.search(low))
+
 
 def _identify_error_file(error_output: str, project_files: list[str]) -> str | None:
-    """
-    Try to find which file caused the error from traceback.
-    Returns filename or None.
-    """
+    """Try to find which file caused the error from traceback. Returns filename or None."""
     for line in error_output.splitlines():
         for f in project_files:
             if Path(f).name in line or f in line:
                 return f
     return None
+
+
+def _call_with_retry(model, prompt: str):
+    """generate_content with exponential-ish backoff on transient rate limits."""
+    last_err: Exception | None = None
+    for attempt in range(1, RATE_LIMIT_RETRIES + 1):
+        try:
+            return model.generate_content(prompt)
+        except Exception as e:
+            if _is_rate_limit(e):
+                last_err = e
+                if attempt < RATE_LIMIT_RETRIES:
+                    time.sleep(RATE_LIMIT_BACKOFF_S * attempt)
+                    continue
+                raise RateLimitError(str(last_err))
+            raise
+    raise RateLimitError(str(last_err))
+
 
 def _plan_project(description: str, language: str) -> dict:
     """
@@ -87,20 +152,14 @@ def _plan_project(description: str, language: str) -> dict:
         "project_name": "my_app",
         "entry_point": "main.py",
         "files": [
-            {
-                "path": "main.py",
-                "description": "Entry point, starts the app"
-            },
-            {
-                "path": "utils/helpers.py",
-                "description": "Utility functions"
-            }
+            {"path": "main.py", "description": "Entry point, starts the app"},
+            {"path": "utils/helpers.py", "description": "Utility functions"}
         ],
         "run_command": "python main.py",
         "dependencies": ["requests", "flask"]
     }
     """
-    model = _get_model(MODEL_PLANNER)
+    model = _get_model()
 
     prompt = f"""You are a senior software architect.
 Plan the complete file structure for the following project.
@@ -128,8 +187,8 @@ Rules:
 
 JSON:"""
 
+    response = _call_with_retry(model, prompt)
     try:
-        response = model.generate_content(prompt)
         raw = _clean_json(response.text)
         return json.loads(raw)
     except json.JSONDecodeError as e:
@@ -142,14 +201,12 @@ def _write_file(
     project_description: str,
     all_files: list[dict],
     language: str,
-    project_dir: Path
+    project_dir: Path,
 ) -> str:
-    """Write one file. Returns the generated code."""
-    model = _get_model(MODEL_WRITER)
+    """Write one file. Returns the generated code. Safe to call from a worker thread."""
+    model = _get_model()
 
-    file_list = "\n".join(
-        f"  - {f['path']}: {f['description']}" for f in all_files
-    )
+    file_list = "\n".join(f"  - {f['path']}: {f['description']}" for f in all_files)
 
     prompt = f"""You are an expert {language} developer.
 Write the code for ONE specific file in a larger project.
@@ -171,44 +228,79 @@ Rules:
 
 Code for {file_path}:"""
 
-    try:
-        response = model.generate_content(prompt)
-        code = _clean_code(response.text)
+    response = _call_with_retry(model, prompt)
+    code = _clean_code(response.text)
 
-        # Save file
-        full_path = project_dir / file_path
-        full_path.parent.mkdir(parents=True, exist_ok=True)
-        full_path.write_text(code, encoding="utf-8")
+    full_path = project_dir / file_path
+    full_path.parent.mkdir(parents=True, exist_ok=True)
+    full_path.write_text(code, encoding="utf-8")
 
-        print(f"[DevAgent] ✅ Written: {file_path}")
-        return code
+    return code
 
-    except Exception as e:
-        if _is_rate_limit(e):
-            raise RateLimitError(str(e))
-        raise
+
+def _write_files_concurrently(
+    files: list[dict],
+    description: str,
+    language: str,
+    project_dir: Path,
+    log,
+) -> tuple[dict[str, str], bool]:
+    """
+    Write every planned file in parallel (each file is an independent API
+    call), instead of one-at-a-time. Returns (file_codes, rate_limited).
+    """
+    file_codes: dict[str, str] = {}
+    valid_files = [f for f in files if f.get("path")]
+    if not valid_files:
+        return file_codes, False
+
+    max_workers = min(MAX_WRITE_WORKERS, len(valid_files))
+    rate_limited = False
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_to_path = {
+            pool.submit(
+                _write_file,
+                f["path"], f.get("description", ""),
+                description, files, language, project_dir,
+            ): f["path"]
+            for f in valid_files
+        }
+
+        for future in as_completed(future_to_path):
+            path = future_to_path[future]
+            try:
+                file_codes[path] = future.result()
+                log(f"✅ Written: {path}")
+            except RateLimitError:
+                rate_limited = True
+                for f in future_to_path:
+                    f.cancel()
+                break
+            except Exception as e:
+                log(f"⚠️ Failed to write {path}: {e}")
+
+    return file_codes, rate_limited
 
 
 def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
     if not dependencies:
         return "No dependencies to install."
 
-    print(f"[DevAgent] 📦 Installing: {dependencies}")
-
     try:
         result = subprocess.run(
             [sys.executable, "-m", "pip", "install"] + dependencies,
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
-            timeout=120, cwd=str(project_dir)
+            timeout=120, cwd=str(project_dir),
         )
         if result.returncode == 0:
-            return f"Installed: {', '.join(dependencies)}"
-        return f"Install warning: {result.stderr[:200]}"
+            return f"📦 Installed: {', '.join(dependencies)}"
+        return f"📦 Install warning: {result.stderr[:200]}"
     except subprocess.TimeoutExpired:
-        return "Dependency install timed out."
+        return "📦 Dependency install timed out."
     except Exception as e:
-        return f"Install error: {e}"
+        return f"📦 Install error: {e}"
 
 
 def _open_vscode(project_dir: Path) -> bool:
@@ -224,9 +316,8 @@ def _open_vscode(project_dir: Path) -> bool:
                 [cmd, str(project_dir)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                shell=True  
+                shell=True,
             )
-            time.sleep(2)
             print(f"[DevAgent] 💻 VSCode opened: {project_dir}")
             return True
         except Exception:
@@ -248,7 +339,7 @@ def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
             parts,
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
-            timeout=timeout, cwd=str(project_dir)
+            timeout=timeout, cwd=str(project_dir),
         )
 
         output = result.stdout.strip()
@@ -266,6 +357,7 @@ def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     except Exception as e:
         return f"Run error: {e}"
 
+
 def _fix_file(
     file_path: str,
     current_code: str,
@@ -273,14 +365,12 @@ def _fix_file(
     project_description: str,
     all_files: list[dict],
     language: str,
-    project_dir: Path
+    project_dir: Path,
 ) -> str:
     """Ask Gemini to fix a specific file based on error output."""
-    model = _get_model(MODEL_PLANNER)
+    model = _get_model()
 
-    file_list = "\n".join(
-        f"  - {f['path']}: {f['description']}" for f in all_files
-    )
+    file_list = "\n".join(f"  - {f['path']}: {f['description']}" for f in all_files)
 
     prompt = f"""You are an expert {language} debugger.
 Fix the file below. It caused an error when the project was run.
@@ -302,40 +392,36 @@ Return ONLY the fixed code — no explanation, no markdown, no backticks.
 
 Fixed code:"""
 
-    try:
-        response = model.generate_content(prompt)
-        fixed = _clean_code(response.text)
+    response = _call_with_retry(model, prompt)
+    fixed = _clean_code(response.text)
 
-        full_path = project_dir / file_path
-        full_path.write_text(fixed, encoding="utf-8")
+    full_path = project_dir / file_path
+    full_path.write_text(fixed, encoding="utf-8")
 
-        print(f"[DevAgent] 🔧 Fixed: {file_path}")
-        return fixed
+    print(f"[DevAgent] 🔧 Fixed: {file_path}")
+    return fixed
 
-    except Exception as e:
-        if _is_rate_limit(e):
-            raise RateLimitError(str(e))
-        raise
 
-class RateLimitError(Exception):
-    pass
 def _build_project(
     description: str,
     language: str,
     project_name: str,
     timeout: int,
     speak=None,
-    player=None
+    player=None,
 ) -> str:
     """
     Full build loop:
-    Plan → Write files → Install deps → Open VSCode → Run → Fix loop
+    Plan → Write files (in parallel) → Install deps + Open VSCode (in parallel)
+    → Run → Fix loop
     """
+    t_start = time.monotonic()
 
     def log(msg: str):
-        print(f"[DevAgent] {msg}")
-        if player:
-            player.write_log(f"[DevAgent] {msg}")
+        with _log_lock:
+            print(f"[DevAgent] {msg}")
+            if player:
+                player.write_log(f"[DevAgent] {msg}")
 
     log("Planning project structure...")
     try:
@@ -354,46 +440,46 @@ def _build_project(
     project_dir = PROJECTS_DIR / proj_name
     project_dir.mkdir(parents=True, exist_ok=True)
 
-    files       = plan.get("files", [])
-    entry_point = plan.get("entry_point", "main.py")
-    run_command = plan.get("run_command", f"python {entry_point}")
+    files        = plan.get("files", [])
+    entry_point  = plan.get("entry_point", "main.py")
+    run_command  = plan.get("run_command", f"python {entry_point}")
     dependencies = plan.get("dependencies", [])
 
     log(f"Project: {proj_name} | Files: {len(files)} | Entry: {entry_point}")
 
-    file_codes: dict[str, str] = {}
+    # Write every file concurrently — each write is an independent API call,
+    # so there's no reason to serialize them like the original loop did.
+    log(f"Writing {len(files)} file(s) in parallel...")
+    file_codes, rate_limited = _write_files_concurrently(
+        files, description, language, project_dir, log
+    )
 
-    for file_info in files:
-        file_path = file_info.get("path", "")
-        file_desc = file_info.get("description", "")
-        if not file_path:
-            continue
-
-        log(f"Writing {file_path}...")
-        try:
-            code = _write_file(
-                file_path, file_desc, description,
-                files, language, project_dir
-            )
-            file_codes[file_path] = code
-        except RateLimitError:
-            msg = "You have reached the rate limit, sir. Please try again shortly."
-            if speak: speak(msg)
-            return msg
-        except Exception as e:
-            log(f"Failed to write {file_path}: {e}")
-            continue
+    if rate_limited:
+        msg = "You have reached the rate limit, sir. Please try again shortly."
+        if speak: speak(msg)
+        return msg
 
     if not file_codes:
         msg = "I could not write any files for this project, sir."
         if speak: speak(msg)
         return msg
 
+    # Dependency install (I/O + network bound) and opening VSCode are
+    # independent of each other — run them concurrently. We only need to
+    # block on the install finishing before we try to run the project.
+    dep_thread = None
     if dependencies:
         log(f"Installing dependencies: {dependencies}")
-        _install_dependencies(dependencies, project_dir)
+        dep_thread = threading.Thread(
+            target=lambda: log(_install_dependencies(dependencies, project_dir)),
+            daemon=True,
+        )
+        dep_thread.start()
 
-    _open_vscode(project_dir)
+    threading.Thread(target=_open_vscode, args=(project_dir,), daemon=True).start()
+
+    if dep_thread:
+        dep_thread.join()
 
     last_output = ""
     for attempt in range(1, MAX_FIX_ATTEMPTS + 1):
@@ -403,10 +489,11 @@ def _build_project(
         log(f"Output: {last_output[:150]}")
 
         if not _has_error(last_output):
+            elapsed = time.monotonic() - t_start
             msg = (
                 f"Project '{proj_name}' is working, sir. "
-                f"Built in {attempt} attempt{'s' if attempt > 1 else ''}. "
-                f"Opened in VSCode at {project_dir}."
+                f"Built in {attempt} attempt{'s' if attempt > 1 else ''} "
+                f"({elapsed:.1f}s total). Opened in VSCode at {project_dir}."
             )
             if speak: speak(msg)
             return f"{msg}\n\nOutput:\n{last_output}"
@@ -428,7 +515,7 @@ def _build_project(
                 description,
                 files,
                 language,
-                project_dir
+                project_dir,
             )
             file_codes[error_file] = fixed
         except RateLimitError:
@@ -445,12 +532,13 @@ def _build_project(
     if speak: speak(msg)
     return f"{msg}\n\nLast error:\n{last_output[:500]}"
 
+
 def dev_agent(
     parameters: dict,
     response=None,
     player=None,
     session_memory=None,
-    speak=None
+    speak=None,
 ) -> str:
     """
     Called from main.py.
@@ -476,5 +564,5 @@ def dev_agent(
         project_name = project_name,
         timeout      = timeout,
         speak        = speak,
-        player       = player
+        player       = player,
     )

@@ -70,17 +70,25 @@ def _compare(items: list, aspect: str) -> str:
     except Exception as e:
         print(f"[WebSearch] ⚠️ Gemini compare failed: {e}")
         all_results = {}
+        failed_items = []
         for item in items:
             try:
                 all_results[item] = _ddg_search(f"{item} {aspect}", max_results=3)
-            except Exception:
+            except Exception as item_err:
+                print(f"[WebSearch] ⚠️ DDG search failed for '{item}': {item_err}")
                 all_results[item] = []
+                failed_items.append(item)
         lines = [f"Comparison — {aspect.upper()}\n{'─'*40}"]
         for item in items:
             lines.append(f"\n▸ {item}")
-            for r in all_results.get(item, [])[:2]:
-                if r.get("snippet"):
-                    lines.append(f"  • {r['snippet']}")
+            snippets = [r["snippet"] for r in all_results.get(item, [])[:2] if r.get("snippet")]
+            if snippets:
+                for s in snippets:
+                    lines.append(f"  • {s}")
+            elif item in failed_items:
+                lines.append("  (search failed for this item)")
+            else:
+                lines.append("  (no results found)")
         return "\n".join(lines)
 
 

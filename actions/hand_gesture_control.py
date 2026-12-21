@@ -99,7 +99,6 @@ def _map_to_screen(x, y, frame_w, frame_h, screen_w, screen_h):
 # ── main capture loop (runs in its own daemon thread) ─────────────────────────
 def _run_gesture_loop(player):
     import cv2
-    import numpy as np
     import pyautogui
 
     pyautogui.FAILSAFE = False

@@ -208,11 +208,6 @@ def _score_turn(text: str) -> dict:
     word_count = len(tokens)
     verbosity  = "brief" if word_count <= 5 else ("detailed" if word_count > 20 else "normal")
 
-    content_terms = [
-        t for t in tokens
-        if len(t) >= PHRASE_MIN_LEN and t not in _STOP_WORDS
-    ]
-
     return {
         "fs":      len(formal_hits) - len(casual_hits),  # formality score
         "hh":      len(humor_hits),                       # humor hits

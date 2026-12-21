@@ -4,7 +4,6 @@ import concurrent.futures
 import platform
 import shutil
 import subprocess
-from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse, quote_plus
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
@@ -257,7 +256,7 @@ class _BrowserThread:
 
     def _on_new_page(self, page):
         """Switch _page reference whenever a new tab/popup opens."""
-        print(f"[Browser] 🔀 New tab detected — switching to it")
+        print("[Browser] 🔀 New tab detected — switching to it")
         self._page = page
 
     async def _close(self):
