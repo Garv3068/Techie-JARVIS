@@ -1,0 +1,111 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Techie</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--c:#37b6ff;--c2:#7defff;--bd:rgba(55,150,255,.55);--bg:rgba(8,26,70,.42);--tx:#cfe8ff;--dim:#6f93c4}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;color:var(--tx);font-family:"Segoe UI",system-ui,sans-serif;
+ background:radial-gradient(ellipse at 50% 55%,#0a2a6e 0%,#06143a 42%,#030914 100%)}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.35;
+ background:repeating-linear-gradient(0deg,rgba(80,160,255,.05) 0 1px,transparent 1px 4px)}
+#app{position:relative;height:100%;display:grid;grid-template-columns:310px 1fr 310px;gap:16px;padding:16px}
+#stage{position:relative;min-width:0}
+#c{position:absolute;left:0;right:0;top:0;bottom:122px;width:100%;height:calc(100% - 122px)}
+#glow{position:absolute;left:50%;bottom:122px;width:70%;height:55%;transform:translateX(-50%);
+ background:radial-gradient(ellipse at 50% 100%,rgba(40,140,255,.45),transparent 65%);pointer-events:none}
+.col{display:flex;flex-direction:column;gap:14px;min-height:0;z-index:2}
+.panel{background:var(--bg);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;
+ box-shadow:0 0 18px rgba(40,130,255,.25),inset 0 0 22px rgba(40,130,255,.10);backdrop-filter:blur(6px)}
+.panel h4{margin:0 0 8px;font-size:12px;letter-spacing:2px;font-weight:600;color:var(--c2);text-transform:uppercase}
+.grow{flex:1;min-height:0;display:flex;flex-direction:column}
+#chat{flex:1;overflow-y:auto;font-size:13px;line-height:1.45;padding-right:4px}
+#chat::-webkit-scrollbar{width:5px}#chat::-webkit-scrollbar-thumb{background:#2a6bd0;border-radius:3px}
+.m{margin:0 0 10px}.m b{display:inline-block;font-size:10px;letter-spacing:1.5px;padding:1px 7px;border-radius:4px;margin-right:6px}
+.m.user b{background:#12386e;color:#bfe3ff}.m.ai b{background:#0b4d78;color:var(--c2)}.m span.t{color:var(--dim);font-size:10px}
+.m div{white-space:pre-wrap;margin-top:3px}.m.ai div{color:#9fe6ff}.m.sys{color:var(--dim);font-size:11px}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:42px;height:42px;border:1px solid var(--c);border-radius:9px;display:grid;place-items:center;font-weight:800;font-size:22px;color:var(--c2);text-shadow:0 0 10px var(--c)}
+.brand h2{margin:0;font-size:22px;letter-spacing:3px;color:#fff;text-shadow:0 0 12px var(--c)}.brand p{margin:2px 0 0;font-size:12px;color:var(--c2)}
+.wave{display:flex;align-items:center;gap:3px;height:30px;margin-top:8px}
+.wave i{display:block;width:3px;border-radius:2px;background:var(--c);height:6px;box-shadow:0 0 6px var(--c)}
+.sug{list-style:none;margin:0;padding:0}.sug li{padding:7px 10px;margin-bottom:6px;border:1px solid rgba(55,150,255,.3);border-radius:8px;font-size:12.5px;cursor:pointer;color:#b6dcff}
+.sug li:hover{background:rgba(55,150,255,.2);border-color:var(--c)}
+.act{font-size:12.5px}.act div{display:flex;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid rgba(55,150,255,.15)}
+.act div span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.act em{color:var(--dim);font-style:normal;font-size:11px}
+.stat{font-size:12.5px;display:grid;grid-template-columns:1fr 1fr;gap:6px 14px}
+.bar{height:6px;border-radius:3px;background:rgba(55,150,255,.2);overflow:hidden;margin-top:3px}.bar i{display:block;height:100%;background:linear-gradient(90deg,#1e6fff,var(--c2));width:0;transition:width .6s}
+.on{color:#3dffa0}.on:before{content:"●";margin-right:5px}
+#dock{position:absolute;left:0;right:0;bottom:0;z-index:3}
+#status{text-align:center;font-size:11px;letter-spacing:3px;color:var(--c2);margin-bottom:8px;text-shadow:0 0 8px var(--c)}
+#box{display:flex;gap:8px;align-items:center;padding:8px 10px}
+#in{flex:1;background:rgba(2,10,30,.6);border:1px solid var(--bd);border-radius:9px;color:#fff;padding:11px 14px;font-size:14px;outline:none;font-family:inherit}
+#in:focus{border-color:var(--c2);box-shadow:0 0 14px rgba(55,182,255,.45)}
+button{background:linear-gradient(180deg,#1b6dff,#0f3fa8);border:1px solid var(--c);color:#fff;border-radius:9px;padding:11px 18px;font-weight:600;letter-spacing:1px;cursor:pointer;font-family:inherit}
+button.ghost{background:transparent;padding:11px 12px;font-size:12px;color:var(--c2)}button:hover{filter:brightness(1.2)}
+#err{position:absolute;top:44%;left:0;right:0;text-align:center;color:var(--c2);letter-spacing:2px;font-size:12px}
+@media(max-width:1000px){#app{grid-template-columns:280px 1fr}#right{display:none}}
+</style></head><body>
+<div id="app">
+ <div class="col" id="left">
+  <div class="panel"><h4>Techie</h4><div id="greet">Hi <span id="nm">Garv</span>!<br>I'm Techie. How can I help you today?</div><div class="wave" id="wave"></div></div>
+  <div class="panel grow"><h4>Conversation</h4><div id="chat"></div></div>
+  <div class="panel"><h4>System Status</h4>
+   <div class="stat"><div>CPU <b id="cpuv">–</b><div class="bar"><i id="cpub"></i></div></div><div>Model<br><b>Techie</b></div>
+   <div>RAM <b id="ramv">–</b><div class="bar"><i id="ramb"></i></div></div><div>Mode<br><b>Developer</b></div></div>
+   <div class="on" id="onl" style="margin-top:8px;font-size:12px">Online</div></div>
+ </div>
+ <div id="stage"><div id="glow"></div><canvas id="c"></canvas><div id="err">LOADING AVATAR…</div>
+  <div id="dock"><div id="status">ONLINE</div>
+   <div class="panel" id="box"><input id="in" autocomplete="off" placeholder="Type a command or ask Techie anything…  (Enter to send)"><button id="send">SEND ▸</button><button class="ghost" id="classic" title="Open classic window">CLASSIC</button></div></div></div>
+ <div class="col" id="right">
+  <div class="panel brand"><div class="logo">T</div><div><h2>TECHIE</h2><p>Your Personal AI Assistant</p></div></div>
+  <div class="panel"><h4>You can ask me anything…</h4><ul class="sug" id="sug"></ul></div>
+  <div class="panel grow"><h4>Recent Activity</h4><div class="act" id="act"><div><span style="color:var(--dim)">No activity yet</span></div></div></div>
+  <div class="panel"><div class="wave" id="wave2" style="margin:0"></div><div style="text-align:center;font-size:13px;color:var(--c2);margin-top:4px">Think. Build. Grow.</div></div>
+ </div>
+</div>
+<script src="techie_vrm.js"></script><script src="avatar.bundle.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const SUGG=["Explain this code","Summarize my notes","Open a file","Show system stats","Help me with DSA"];
+SUGG.forEach(s=>{const li=document.createElement('li');li.textContent='“'+s+'”';li.onclick=()=>{$('in').value=s;$('in').focus()};$('sug').appendChild(li)});
+// waveforms
+function mk(el,n){for(let i=0;i<n;i++)el.appendChild(document.createElement('i'))}
+mk($('wave'),36);mk($('wave2'),30);
+let speaking=false;
+setInterval(()=>{document.querySelectorAll('.wave').forEach(w=>[...w.children].forEach((b,i)=>{
+ const a=speaking?6+Math.random()*24:4+Math.abs(Math.sin(Date.now()/700+i*.6))*6;b.style.height=a+'px'}))},90);
+// chat
+function add(who,text,time){const d=document.createElement('div');d.className='m '+who;
+ if(who==='sys'){d.textContent=text}else{d.innerHTML='<b>'+(who==='user'?'YOU':'TECHIE')+'</b><span class="t"></span><div></div>';
+ d.querySelector('.t').textContent=time||'';d.querySelector('div').textContent=text}
+ const c=$('chat');c.appendChild(d);c.scrollTop=c.scrollHeight}
+const acts=[];
+function activity(text,time){acts.unshift([text,time]);acts.length=Math.min(acts.length,6);
+ $('act').innerHTML='';acts.forEach(([t,tm])=>{const d=document.createElement('div');
+ d.innerHTML='<span></span><em></em>';d.children[0].textContent=t;d.children[1].textContent=tm;$('act').appendChild(d)})}
+let voice=false,textUntil=0;
+function apply(){const on=voice||Date.now()<textUntil;if(on!==speaking){speaking=on;if(window.avatar)avatar.setSpeaking(on);
+ $('status').textContent=on?'SPEAKING':'ONLINE'}}
+setInterval(apply,150);
+function setSpeaking(v){voice=v;apply()}
+function talkFor(text){textUntil=Math.max(textUntil,Date.now()+Math.min(20000,Math.max(2500,text.length*65)));apply()}
+window.hud={onMsg(m){
+ if(m.t==='log'){add(m.who,m.text,m.time);
+  if(m.who==='user'){$('status').textContent='PROCESSING…';activity('You asked: “'+m.text.slice(0,40)+'”',m.time||'')}
+  else if(m.who==='ai'){talkFor(m.text)}}
+ else if(m.t==='speaking')setSpeaking(m.v);
+ else if(m.t==='stats'){$('cpuv').textContent=m.cpu+'%';$('cpub').style.width=m.cpu+'%';$('ramv').textContent=m.ram+'%';$('ramb').style.width=m.ram+'%'}
+ else if(m.t==='name'){$('nm').textContent=m.v}}};
+// input
+function send(){const v=$('in').value.trim();if(!v)return;$('in').value='';
+ if(window.pywebview&&pywebview.api)pywebview.api.send_text(v);else add('user',v,'')}
+$('send').onclick=send;$('in').addEventListener('keydown',e=>{if(e.key==='Enter')send()});
+$('classic').onclick=()=>{if(window.pywebview&&pywebview.api)pywebview.api.classic()};
+let _rd=false;function avReady(){if(_rd)return;_rd=true;$('err').style.display='none';const go=()=>pywebview.api.ready();
+ if(window.pywebview&&pywebview.api)go();else window.addEventListener('pywebviewready',go)}
+window.addEventListener('avatar-ready',avReady);if(window.__avatarReady)avReady();
+const _w=setInterval(()=>{if(window.__avatarReady){avReady();clearInterval(_w)}},200);
+window.addEventListener('avatar-error',e=>$('err').textContent='AVATAR LOAD FAILED: '+e.detail);
+// demo mode when opened in a plain browser
+if(!window.pywebview){setTimeout(()=>{add('ai','Hello Garv. How can I assist you today?','19:11')},400)}
+</script></body></html>
