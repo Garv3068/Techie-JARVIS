@@ -2,17 +2,21 @@
 
 ### Your Personal AI Desktop Companion — Built by Garv Goel
 
-\<p align="center">
-&#x20; \<img src="[https://img.shields.io/badge/Python-3.11+-blue?logo=python&logoColor=white](https://img.shields.io/badge/Python-3.11+-blue?logo=python\&logoColor=white)" />
-&#x20; \<img src="[https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows\&logoColor=white)" />
-&#x20; \<img src="[https://img.shields.io/badge/AI-Gemini-8E75B2?logo=googlegemini&logoColor=white](https://img.shields.io/badge/AI-Gemini-8E75B2?logo=googlegemini\&logoColor=white)" />
-&#x20; \<img src="[https://img.shields.io/badge/Interface-3D%20Avatar-00D4FF](https://img.shields.io/badge/Interface-3D%20Avatar-00D4FF)" />
-&#x20; \<img src="[https://img.shields.io/badge/Status-Active%20Development-success](https://img.shields.io/badge/Status-Active%20Development-success)" />
-\</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.11+-blue?logo=python&logoColor=white" />
+  <img src="https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white" />
+  <img src="https://img.shields.io/badge/AI-Gemini-8E75B2?logo=googlegemini&logoColor=white" />
+  <img src="https://img.shields.io/badge/Interface-3D%20Avatar-00D4FF" />
+  <img src="https://img.shields.io/badge/Status-Active%20Development-success" />
+</p>
 
-\<p align="center">
-&#x20; \<b>Not just another chatbot. An AI companion that can understand, interact, and help control your desktop.\</b>
-\</p>
+<p align="center">
+  <b>Not just another chatbot. An AI companion that can understand, interact, and help control your desktop.</b>
+</p>
+
+---
+
+
 
 ---
 
